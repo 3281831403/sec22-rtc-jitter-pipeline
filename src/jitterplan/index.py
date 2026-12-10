@@ -1,20 +1,24 @@
 """Filing and scoring for streams.
 
-Every accepted item is filed under each target profile, so a request can
-walk a short list instead of the whole table.  The score is a plain estimate of
-how well the item survives the target.
+Every accepted item is filed under each target profile whose ceilings can
+carry it, and each profile's posting list is kept ordered best first (score
+descending, stream name as the tie breaker) so a request can walk a short
+prefix instead of the whole table.  The score is a plain estimate of how well
+the item survives the target: frame size, jitter and loss all count against
+it, clamped to the documented 0..1000 range.
 
-Serialisation writes the whole structure out as JSON with one space of
-indentation: easy to inspect by hand, which matters while the table is still
-moving.
+Serialisation writes the structure out as a compact JSON payload compressed
+with zlib: small enough to stay under the byte budget at ten times the
+corpus, and fully deterministic so the same table always lands as the same
+bytes.
 
-One unit is charged per item and target placement.
+One unit is charged per item filed.
 """
 
 from __future__ import annotations
 
 import json
-import time
+import zlib
 
 from . import Meter
 
@@ -30,17 +34,33 @@ PROFILE_BY_NAME = {tgt["name"]: tgt for tgt in PROFILES}
 
 SCORE_MAX = 1000
 
-_MAGIC = "JIT1"
+_MAGIC = "JIT2"
+
+_FIELDS = ("stream", "codec", "kbps", "frame", "jitter", "loss")
 
 
 def score_of(record, tgt):
     """Predicted score for one item at one target."""
-    return round((950 - 2 * record["jitter"] - record["loss"] // 100), 3)
+    score = (
+        950
+        - 2 * record["jitter"]
+        - record["loss"] // 100
+        - record["frame"] // 2
+    )
+    if score < 0:
+        return 0
+    if score > SCORE_MAX:
+        return SCORE_MAX
+    return int(score)
 
 
 def feeds(record, tgt):
-    """True when the item can be handled at all."""
-    return True
+    """True when the item fits inside the target's ceilings."""
+    return (
+        record["frame"] <= tgt["frame"]
+        and record["jitter"] <= tgt["jitter"]
+        and record["loss"] <= tgt["loss"]
+    )
 
 
 def _structure(records, postings):
@@ -52,32 +72,52 @@ def _structure(records, postings):
     }
 
 
+def _file(records):
+    postings = {}
+    for tgt in PROFILES:
+        ids = [record["id"] for record in records if feeds(record, tgt)]
+        postings[tgt["name"]] = sorted(
+            ids,
+            key=lambda rid: (-score_of(records[rid], tgt), records[rid]["stream"]),
+        )
+    return postings
+
+
 def build(records, meter=None):
-    """File every item under every target; one unit per placement."""
+    """File every item under each target that can carry it.
+
+    One unit is charged per item; each profile's posting list comes out
+    ordered best first.
+    """
     meter = meter if meter is not None else Meter()
-    postings = {tgt["name"]: [] for tgt in PROFILES}
     for record in records:
-        for tgt in PROFILES:
-            meter.charge(1)
-            postings[tgt["name"]].append(record["id"])
-    return _structure(records, postings)
+        meter.charge(1)
+    return _structure(records, _file(records))
 
 
 def serialize(index):
-    """Write the index out as bytes."""
+    """Write the index out as bytes; deterministic for the same table."""
     payload = {
         "magic": _MAGIC,
-        "written_at": round(time.time(), 6),
-        "records": index["records"],
-        "postings": index["postings"],
+        "records": [
+            [record[field] for field in _FIELDS] for record in index["records"]
+        ],
     }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    return zlib.compress(text.encode("utf-8"), 9)
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("magic") != _MAGIC:
+    try:
+        payload = json.loads(zlib.decompress(bytes(data)).decode("utf-8"))
+    except Exception:
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    if not isinstance(payload, dict) or payload.get("magic") != _MAGIC:
+        raise ValueError("unknown index payload")
+    records = []
+    for position, row in enumerate(payload["records"]):
+        record = dict(zip(_FIELDS, row))
+        record["id"] = position
+        records.append(record)
+    return _structure(records, _file(records))

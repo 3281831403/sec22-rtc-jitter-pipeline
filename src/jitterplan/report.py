@@ -1,26 +1,25 @@
 """Run summary.
 
 The summary is the only thing most operators look at, so it stays small and
-flat: counters plus the busiest kinds.  It is rendered with a readable layout
-because it is pasted into hand-over tickets, and the wall clock reading is kept
-so a slow run can be spotted without extra tooling.
+flat: counters, the store reading and the busiest kinds.  It carries no wall
+clock reading, so two identical runs render byte for byte the same text.
 """
 
 from __future__ import annotations
 
 import json
-import time
 
 
 def build(state):
     """Collect the counters for a run."""
     stats = state["stats"]
+    store = state["cache"].stats()
 
     per_kind = {}
     for record in state["records"]:
         name = record["codec"]
         per_kind[name] = per_kind.get(name, 0) + 1
-    busiest = sorted({name for name in per_kind})[:3]
+    busiest = sorted(per_kind.items(), key=lambda pair: (-pair[1], pair[0]))[:3]
 
     accepted = int(stats.get("accepted", 0))
     rejected = int(stats.get("rejected", 0))
@@ -29,11 +28,13 @@ def build(state):
         "rejected": rejected,
         "reject_reasons": dict(stats.get("reject_reasons", {})),
         "total": accepted + rejected,
+        "buffered": store["size"],
         "requests": int(stats.get("requests", 0)),
         "emitted": int(stats.get("emitted", 0)),
-        "top_codecs": list(busiest),
-        "version": 1,
-        "elapsed_ms": round(time.time() % 1000.0, 6),
+        "cache_hits": store["hits"],
+        "cache_misses": store["misses"],
+        "top_codecs": [[name, count] for name, count in busiest],
+        "version": "1",
     }
 
 
