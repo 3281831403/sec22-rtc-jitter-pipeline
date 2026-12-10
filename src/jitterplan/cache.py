@@ -1,16 +1,15 @@
 """Bounded store for assembled request results.
 
-The key of an entry is the two things that decide how long a result list may be.
-When the store is full one resident is dropped so a burst of distinct requests
-cannot grow it without bound; picking the victim at random keeps admission
-unbiased when the popularity of requests shifts.
-
-Values are handed back exactly as they were stored.
+A cached answer is only reusable when the profile, score floor and limit all
+match, so the cache key carries all three.  The resident count never exceeds the
+capacity: when a new key arrives at a full store the oldest resident is evicted
+(first in, first out -- deterministic, no random victim).  A capacity of zero
+disables storage entirely, so even the first entry is never retained.
 """
 
 from __future__ import annotations
 
-import random
+from collections import OrderedDict
 
 
 class Cache:
@@ -18,31 +17,37 @@ class Cache:
 
     def __init__(self, capacity=8):
         self.capacity = int(capacity)
-        self._data = {}
+        self._data = OrderedDict()
         self.hits = 0
         self.misses = 0
 
     @staticmethod
     def key_of(spec):
-        return (spec["profile"], spec["min_score"])
+        return (spec["profile"], spec["min_score"], spec["limit"])
 
     def get(self, spec):
         key = self.key_of(spec)
-        if key in self._data:
-            self.hits += 1
-            return self._data[key]
-        self.misses += 1
-        return None
+        value = self._data.get(key)
+        if value is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        return value
 
     def put(self, spec, value):
+        if self.capacity <= 0:
+            return
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data)
-            self._data.pop(random.choice(victims))
+        if key in self._data:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            return
+        if len(self._data) >= self.capacity:
+            self._data.popitem(last=False)
         self._data[key] = value
 
     def stats(self):
         return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}
 
     def keys(self):
-        return sorted(self._data, key=repr)
+        return list(self._data.keys())
